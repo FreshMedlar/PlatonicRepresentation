@@ -99,6 +99,7 @@ class AutoregressiveCorpusLoader:
         max_recap_anchors: int = 10000,
         max_books: int = 0,
         use_clean_paraphrases: bool = False,
+        use_qqp: bool = True,
         min_doc_sentences: int = 4,
         test_ratio: float = 0.1,
         seed: int = 42,
@@ -110,6 +111,7 @@ class AutoregressiveCorpusLoader:
         self.max_recap_anchors = max_recap_anchors
         self.max_books = max_books
         self.use_clean_paraphrases = use_clean_paraphrases
+        self.use_qqp = use_qqp
         self.min_doc_sentences = min_doc_sentences
         self.test_ratio = test_ratio
 
@@ -158,17 +160,18 @@ class AutoregressiveCorpusLoader:
                     if r["label"] == 1 and 20 <= len(r["sentence1"].strip()) <= 240 and 20 <= len(r["sentence2"].strip()) <= 240
                 ]
                 self.extra_paraphrase_pairs.extend(mrpc_pairs)
-                qqp = load_dataset("nyu-mll/glue", "qqp", split="train")
-                qqp_pairs = [
-                    (r["question1"].strip(), r["question2"].strip())
-                    for r in qqp
-                    if r["label"] == 1 and 20 <= len(r["question1"].strip()) <= 220 and 20 <= len(r["question2"].strip()) <= 220
-                ]
-                self.rng.shuffle(qqp_pairs)
-                self.extra_paraphrase_pairs.extend(qqp_pairs[:25000])
+                if self.use_qqp:
+                    qqp = load_dataset("nyu-mll/glue", "qqp", split="train")
+                    qqp_pairs = [
+                        (r["question1"].strip(), r["question2"].strip())
+                        for r in qqp
+                        if r["label"] == 1 and 20 <= len(r["question1"].strip()) <= 220 and 20 <= len(r["question2"].strip()) <= 220
+                    ]
+                    self.rng.shuffle(qqp_pairs)
+                    self.extra_paraphrase_pairs.extend(qqp_pairs[:25000])
                 print(
                     f"[+] Loaded {len(self.extra_paraphrase_pairs)} clean paraphrase pairs "
-                    f"(PAWS={len(paws_pairs)}, MRPC={len(mrpc_pairs)}, QQP={min(25000, len(qqp_pairs))})."
+                    f"(PAWS={len(paws_pairs)}, MRPC={len(mrpc_pairs)}, QQP={min(25000, len(qqp_pairs)) if self.use_qqp else 0})."
                 )
             except Exception as e:
                 print(f"[!] Warning: extra paraphrase loading failed ({e})")

@@ -195,6 +195,7 @@ def compute_joint_autoregressive_step(
     ar_mse_weight: float = 1.0,
     ar_nce_temp: float = 0.12,
     detach_ar_nce_tgt: bool = True,
+    pred_sigreg_weight: float = 0.0,
 ) -> Dict[str, torch.Tensor]:
     """
     Executes one joint autoregressive + good-view JEPA forward pass.
@@ -242,8 +243,22 @@ def compute_joint_autoregressive_step(
 
     gv_mse = F.mse_loss(e1, e2)
     reg_loss = sigreg(all_z)
+    # Anti-collapse on the predictor outputs: without this, MSE/cosine regression toward
+    # highly uncertain next sentences drives z_preds toward the conditional mean, a
+    # low-rank blob (p1_erank ~ 6). SIGReg forces the z_pred batch distribution to stay
+    # as spread as the encoder's own (isotropic) embedding distribution.
+    if pred_sigreg_weight > 0.0 and pred_flat.size(0) >= 2:
+        pred_reg = sigreg(pred_flat)
+    else:
+        pred_reg = torch.zeros((), device=all_z.device, dtype=all_z.dtype)
 
-    total_loss = ar_mse_weight * ar_mse + cos_weight * ar_cos_loss + gv_weight * gv_mse + reg_weight * reg_loss
+    total_loss = (
+        ar_mse_weight * ar_mse
+        + cos_weight * ar_cos_loss
+        + gv_weight * gv_mse
+        + reg_weight * reg_loss
+        + pred_sigreg_weight * pred_reg
+    )
     if ar_nce_weight > 0.0 and pred_flat.size(0) >= 2:
         nce_tgt = tgt_flat.detach() if detach_ar_nce_tgt else tgt_flat
         total_loss = total_loss + ar_nce_weight * compute_symmetric_infonce(pred_flat, nce_tgt, temperature=ar_nce_temp)
@@ -262,6 +277,7 @@ def compute_joint_autoregressive_step(
         "gv_mse": gv_mse,
         "reg_loss": reg_loss,
         "supply_loss": supply_loss,
+        "pred_reg_loss": pred_reg,
     }
 
 
@@ -414,11 +430,14 @@ def train_autoregressive_jepa(
     from_s12: bool = False,
     max_books: int = 0,
     clean_paraphrases: bool = False,
+    use_qqp: bool = True,
     lr_s3: float = 1e-4,
     gv_weight_s3: float = 1.5,
-    ar_mse_weight_s3: float = 0.2,
-    ar_nce_weight_s3: float = 0.35,
-    ar_nce_temp: float = 0.25,
+    ar_mse_weight_s3: float = 0.05,
+    ar_nce_weight_s3: float = 0.65,
+    ar_nce_temp: float = 0.15,
+    pred_sigreg_weight_s2: float = 0.01,
+    pred_sigreg_weight_s3: float = 0.02,
     resume_s1: bool = False,
     lr_s1: float = 5e-4,
     lr_s2: float = 3e-4,
@@ -444,6 +463,7 @@ def train_autoregressive_jepa(
         max_recap_anchors=0 if clean_paraphrases else 10000,
         max_books=max_books,
         use_clean_paraphrases=clean_paraphrases,
+        use_qqp=use_qqp,
     )
 
     tok_path = os.path.join(save_dir, "tokenizer.json")
@@ -670,6 +690,9 @@ def train_autoregressive_jepa(
                     tot_l = 0.10 * mse_l + 0.30 * cos_l + 0.60 * compute_symmetric_infonce(p_flat, t_flat, temperature=0.15)
                 else:
                     tot_l = mse_l + 0.5 * cos_l
+                # Keep the predictor output distribution spread (see compute_joint_autoregressive_step)
+                if pred_sigreg_weight_s2 > 0.0 and p_flat.size(0) >= 2:
+                    tot_l = tot_l + pred_sigreg_weight_s2 * sigreg(p_flat)
                 tot_l.backward()
                 torch.nn.utils.clip_grad_norm_(predictor.parameters(), 1.0)
                 opt2.step()
@@ -719,7 +742,7 @@ def train_autoregressive_jepa(
         opt3 = create_optimizer(joint_module, lr=lr_s3, weight_decay=0.02)
         sched3 = get_cosine_schedule_with_warmup(opt3, min(100, n_batches), epochs_s3 * n_batches)
 
-        s3_tot, s3_mse, s3_cos, s3_gv, s3_reg, s3_sup = [], [], [], [], [], []
+        s3_tot, s3_mse, s3_cos, s3_gv, s3_reg, s3_sup, s3_preg = [], [], [], [], [], [], []
         best_s3_score = -1e9
         best_s3_enc = None
         best_s3_pred = None
@@ -728,7 +751,7 @@ def train_autoregressive_jepa(
             encoder.train()
             predictor.train()
             perm_doc = torch.randperm(n_tr, device=device)
-            ep_t = ep_m = ep_c = ep_g = ep_r = ep_s = 0.0
+            ep_t = ep_m = ep_c = ep_g = ep_r = ep_s = ep_pr = 0.0
             for b in range(n_batches):
                 idx = perm_doc[b * joint_batch_size : (b + 1) * joint_batch_size]
                 gv_idx = torch.randint(0, n_gv, (gv_bs,), device=device)
@@ -755,6 +778,7 @@ def train_autoregressive_jepa(
                     ar_mse_weight=ar_mse_weight_s3,
                     ar_nce_temp=ar_nce_temp,
                     detach_ar_nce_tgt=False,
+                    pred_sigreg_weight=pred_sigreg_weight_s3,
                 )
                 step_out["total_loss"].backward()
                 torch.nn.utils.clip_grad_norm_(joint_params, 1.0)
@@ -767,6 +791,7 @@ def train_autoregressive_jepa(
                 ep_g += step_out["gv_mse"].item()
                 ep_r += step_out["reg_loss"].item()
                 ep_s += step_out["supply_loss"].item()
+                ep_pr += step_out["pred_reg_loss"].item()
 
             s3_tot.append(ep_t / n_batches)
             s3_mse.append(ep_m / n_batches)
@@ -774,6 +799,7 @@ def train_autoregressive_jepa(
             s3_gv.append(ep_g / n_batches)
             s3_reg.append(ep_r / n_batches)
             s3_sup.append(ep_s / n_batches)
+            s3_preg.append(ep_pr / n_batches)
 
             if n_batches >= 400 or (ep + 1) % 2 == 0 or ep == epochs_s3 - 1:
                 te_mse, te_cos = evaluate_predictor_on_windows(encoder, predictor, win_test)
@@ -789,9 +815,9 @@ def train_autoregressive_jepa(
                     best_s3_pred = {k: v.detach().cpu().clone() for k, v in predictor.state_dict().items()}
                 print(
                     f"  [S3 Joint {ep+1:02d}/{epochs_s3}] AR MSE: {s3_mse[-1]:.4f} | AR Cos: {s3_cos[-1]:+.3f} "
-                    f"| GV MSE: {s3_gv[-1]:.4f} | SIGReg: {s3_reg[-1]:.2f} | SADL: {s3_sup[-1]:.4f} "
+                    f"| GV MSE: {s3_gv[-1]:.4f} | SIGReg: {s3_reg[-1]:.2f} | PredReg: {s3_preg[-1]:.2f} | SADL: {s3_sup[-1]:.4f} "
                     f"| f_H={h_st['f']:.3f} erank_H={h_st['erank']:.1f} | Test MSE: {te_mse:.4f} (Cos {te_cos:+.3f}) "
-                    f"| Win P@1(1s/3s): {ret_s3['p1_1step']*100:.1f}%/{ret_s3['p1_3step']*100:.1f}%"
+                    f"| Win P@1(1s/3s): {ret_s3['p1_1step']*100:.1f}%/{ret_s3['p1_3step']*100:.1f}% | p1_erank={ret_s3['p1_erank']:.1f}"
                 )
 
         if best_s3_enc is not None and best_s3_pred is not None:
@@ -800,6 +826,7 @@ def train_autoregressive_jepa(
         logs["stage3_joint"] = {
             "total_loss": s3_tot, "ar_mse": s3_mse, "ar_cos": s3_cos,
             "gv_mse": s3_gv, "reg_loss": s3_reg, "supply_loss": s3_sup,
+            "pred_reg_loss": s3_preg,
             "best_win_p1": best_s3_score,
         }
         s3_enc = {"encoder": encoder.state_dict(), "history": logs["stage3_joint"]}
@@ -960,11 +987,14 @@ def parse_args():
     parser.add_argument("--max_seq_len", type=int, default=48)
     parser.add_argument("--max_books", type=int, default=0, help="Number of PG-19 books to stream")
     parser.add_argument("--clean_paraphrases", action="store_true", help="Use PAWS+MRPC+QQP+filtered TaPaCo (no Recap)")
+    parser.add_argument("--no_qqp", action="store_true", help="Exclude QQP from clean paraphrase pairs (PAWS+MRPC+TaPaCo only)")
     parser.add_argument("--lr_s3", type=float, default=1e-4)
     parser.add_argument("--gv_weight_s3", type=float, default=1.5)
-    parser.add_argument("--ar_mse_weight_s3", type=float, default=0.2)
-    parser.add_argument("--ar_nce_weight_s3", type=float, default=0.35)
-    parser.add_argument("--ar_nce_temp", type=float, default=0.25)
+    parser.add_argument("--ar_mse_weight_s3", type=float, default=0.05, help="Stage 3 AR MSE weight (low: MSE pulls z_preds toward the conditional mean)")
+    parser.add_argument("--ar_nce_weight_s3", type=float, default=0.65, help="Stage 3 symmetric InfoNCE weight on z_preds")
+    parser.add_argument("--ar_nce_temp", type=float, default=0.15, help="Stage 3 InfoNCE temperature")
+    parser.add_argument("--pred_sigreg_weight_s2", type=float, default=0.01, help="Per-batch SIGReg weight on z_preds in Stage 2 (0 disables)")
+    parser.add_argument("--pred_sigreg_weight_s3", type=float, default=0.02, help="Per-batch SIGReg weight on z_preds in Stage 3 (0 disables)")
     parser.add_argument("--resume_s1", action="store_true", help="Resume Stage 1 from encoder.pt/encoder_s1.pt")
     parser.add_argument("--lr_s1", type=float, default=5e-4)
     parser.add_argument("--lr_s2", type=float, default=3e-4)
@@ -1012,11 +1042,14 @@ if __name__ == "__main__":
         from_s12=args.from_s12,
         max_books=args.max_books,
         clean_paraphrases=args.clean_paraphrases,
+        use_qqp=not args.no_qqp,
         lr_s3=args.lr_s3,
         gv_weight_s3=args.gv_weight_s3,
         ar_mse_weight_s3=args.ar_mse_weight_s3,
         ar_nce_weight_s3=args.ar_nce_weight_s3,
         ar_nce_temp=args.ar_nce_temp,
+        pred_sigreg_weight_s2=args.pred_sigreg_weight_s2,
+        pred_sigreg_weight_s3=args.pred_sigreg_weight_s3,
         resume_s1=args.resume_s1,
         lr_s1=args.lr_s1,
         lr_s2=args.lr_s2,

@@ -117,6 +117,53 @@ class TestAutoregressiveJEPA(unittest.TestCase):
         self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in encoder.parameters()))
         self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in predictor.parameters()))
 
+    def test_pred_sigreg_penalizes_collapsed_predictions(self):
+        """SIGReg on z_preds must penalize low-rank (collapsed) output batches more than spread ones."""
+        sigreg = SIGRegLoss(latent_dim=16, num_projections=64, knots=9)
+        spread = torch.randn(64, 16)
+        collapsed = spread[0:1].expand(64, 16) + 0.01 * torch.randn(64, 16)
+        self.assertTrue(sigreg(collapsed).item() > sigreg(spread).item())
+
+    def test_joint_step_pred_sigreg_loss_and_gradients(self):
+        enc_cfg = EncoderConfig(
+            vocab_size=50, max_seq_len=12, d_model=32, num_layers=1, num_heads=2, d_ff=64, latent_dim=16, dropout=0.0
+        )
+        pred_cfg = PredictorConfig(
+            latent_dim=16, max_steps=4, d_model=32, num_layers=1, num_heads=2, d_ff=64, reg_weight=0.0
+        )
+        encoder = TextJEPAEncoder(enc_cfg)
+        predictor = LatentPredictor(pred_cfg)
+        sigreg = SIGRegLoss(latent_dim=16, num_projections=32, knots=9)
+        encoder.train()
+        predictor.train()
+
+        doc_ids = torch.randint(1, 50, (4, 4, 12))
+        doc_masks = torch.ones(4, 4, 12, dtype=torch.long)
+        doc_valid = torch.ones(4, 4, dtype=torch.bool)
+        gv1_ids = torch.randint(1, 50, (6, 12))
+        gv1_masks = torch.ones(6, 12, dtype=torch.long)
+        gv2_ids = torch.randint(1, 50, (6, 12))
+        gv2_masks = torch.ones(6, 12, dtype=torch.long)
+
+        kwargs = dict(
+            reg_weight=0.10, ar_mse_weight=0.05, ar_nce_weight=0.65, ar_nce_temp=0.15,
+        )
+        out_off = compute_joint_autoregressive_step(
+            encoder, predictor, sigreg, doc_ids, doc_masks, doc_valid,
+            gv1_ids, gv1_masks, gv2_ids, gv2_masks, pred_sigreg_weight=0.0, **kwargs,
+        )
+        self.assertEqual(out_off["pred_reg_loss"].item(), 0.0)
+
+        out_on = compute_joint_autoregressive_step(
+            encoder, predictor, sigreg, doc_ids, doc_masks, doc_valid,
+            gv1_ids, gv1_masks, gv2_ids, gv2_masks, pred_sigreg_weight=0.02, **kwargs,
+        )
+        self.assertTrue(torch.isfinite(out_on["pred_reg_loss"]))
+        self.assertGreater(out_on["pred_reg_loss"].item(), 0.0)
+        self.assertGreater(out_on["total_loss"].item(), out_off["total_loss"].item())
+        out_on["total_loss"].backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in predictor.parameters()))
+
 
 if __name__ == "__main__":
     unittest.main()

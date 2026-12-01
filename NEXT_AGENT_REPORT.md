@@ -86,3 +86,52 @@ export ROCM_PATH=/opt/rocm
 - Modified: `configs/config.py`, `src/evaluation/benchmark.py`, `src/models/__init__.py`, `src/models/encoder.py`, `src/models/pipeline.py`, `src/models/predictor.py`, `src/models/sigreg.py`, `src/training/gpu_fast_trainer.py`, `src/training/train_encoder.py`
 - Added: `src/data/autoregressive_corpus_loader.py`, `src/models/sadl.py`, `src/training/autoregressive_trainer.py`, `tests/test_autoregressive_jepa.py`, `tests/test_sadl.py`, `PHASE1_SUMMARY.md`, `NEXT_AGENT_REPORT.md`
 - Recommended cleanup once final Tier A / 30M validation is complete: move `GPUMonitor` from `src/training/gpu_fast_trainer.py` into `src/training/trainer_utils.py`, update `README.md`, and merge `exp/autoregressive-jepa` into `main`.
+
+---
+
+## 5. Encoder Re-Runs on the `ares` Workstation (2026-12-01)
+
+> **Machine context**: everything in this section was run on the **`ares` PC** ( robotics/sim2real workstation, RTX 3090 24 GB, 56 CPU cores, conda env `rooster_cuda`: `torch 2.7.0+cu126`, `datasets 3.5.0`; repo at `~/Projects_ema/PlatonicRepresentation`, branch `main`). This is a **different machine** from the 31.91M reference run above, which was trained on the **`medlar` PC** (AMD/ROCm — hence the `HSA_OVERRIDE_GFX_VERSION=10.3.0` exports; venv `/home/medlar/Projects/.venv`, which does not exist on `ares`). The `medlar` checkpoints (`checkpoints_30m_jepa/`, 816 MB) are **not present on `ares`**; only the code is shared.
+
+### 5.1 Code changes made on `ares` (uncommitted, on `main`)
+
+1. **Per-batch SIGReg on predictor outputs** (anti-collapse fix for `p1_erank = 6.03`): `compute_joint_autoregressive_step` now takes `pred_sigreg_weight` and adds `SIGReg(z_preds)` to the loss (returned as `pred_reg_loss`); applied in Stage 2 (`--pred_sigreg_weight_s2`, default 0.01) and Stage 3 (`--pred_sigreg_weight_s3`, default 0.02), logged per epoch as `PredReg`.
+2. **Stage 3 loss reweighting** per this report's recommendation: defaults now `--ar_mse_weight_s3 0.05 --ar_nce_weight_s3 0.65 --ar_nce_temp 0.15` (was 0.2 / 0.35 / 0.25).
+3. **`--no_qqp` flag** (`AutoregressiveCorpusLoader(use_qqp=False)`): excludes the noisy Quora duplicates from clean-paraphrase pairs (PAWS + MRPC + TaPaCo only).
+4. Two new tests in `tests/test_autoregressive_jepa.py` (collapsed-batch penalty, loss/gradient wiring). Suite: **37/37 passing**.
+
+### 5.2 Run `run1` — from-scratch Stage 1 (32,768 pairs × 30 epochs, ~12.3 min)
+
+Same 31.91M architecture (`d=384, L=5, H=12, k=384, L_seq=64, V=4000`; encoder 10.70M). Pool: PAWS 21,829 + MRPC 2,474 pairs + 30,000 TaPaCo clusters (QQP excluded), tokenizer/caches built fresh (HF downloads). Artifacts: `/media/hdd-1/platonic_jepa/run1/` (`encoder.pt`, `encoder_s1.pt`, `gv_cache.pt`, window/decoder caches, `ar_benchmark_report.json`).
+
+| Metric (unseen pairs) | `run1` (S1 only) | `medlar` 31.91M final (all 4 stages) |
+|---|---|---|
+| STS-B Spearman ρ | **0.4359** | 0.4136 |
+| Alignment L_align ↓ | **0.3615** | 0.4938 |
+| Uniformity ↓ | −3.6249 | −3.6812 |
+| Effective rank (Z) | 122.7 / 384 | 181.8 / 384 |
+| f_H / erank(H) | 0.820 / 50.3 | 0.840 / 100.8 |
+| Final train InvMSE / SIGReg | 0.0840 / 2.89 | — |
+
+Stage 1 **alone already beats the reference run's final STS-B** (0.436 vs 0.414) and halves unseen-pair alignment loss; weaker spot is effective rank (122.7 vs ~195), attributed to the smaller/cleaner pool giving less spread pressure. (Decoder/predictor metrics in this run's report are meaningless — those components were untrained.)
+
+### 5.3 Run `run2` — warm-continue `run1` on 100k pairs (1 epoch, LR 1.5e-4, 71 s)
+
+Loaded `run1/encoder.pt`, built a fresh 100,000-pair good-view cache (same sources), trained 1 epoch. Artifacts: `/media/hdd-1/platonic_jepa/run2/` (`encoder.pt`, `encoder_s1.pt`, 100k `gv_cache.pt`). `run1` originals left untouched.
+
+| Metric (unseen pairs) | `run1` | `run2` |
+|---|---|---|
+| STS-B Spearman ρ | 0.4359 | **0.4642** |
+| Alignment L_align ↓ | 0.3615 | **0.1570** |
+| Effective rank (Z) | 122.7 | 80.3 ↓ |
+| f_H / erank(H) | 0.820 / 50.3 | 0.636 / 21.0 ↓ |
+| Train SIGReg (new pool) | 2.89 | 5.49 |
+| Train InvMSE (new pool) | 0.084 (memorized cache) | 0.334 (mostly fresh pairs — honest generalization gap) |
+
+**Interpretation**: one short epoch bought a large semantic gain (STS-B 0.464, alignment 2.3× better — both now well past the `medlar` reference) but compressed the geometry (rank 122.7 → 80, f_H 0.82 → 0.64): the single-epoch cosine schedule spent its budget on alignment before SIGReg could re-equilibrate spread.
+
+### 5.4 Next steps on `ares`
+
+1. Resume `run2`'s encoder on the existing 100k cache for ~10 epochs at LR 1.5e-4 — expected to keep the STS-B/alignment gains while SIGReg recovers effective rank toward 150+.
+2. Then Stage 2/3 with the new `pred_sigreg` terms active and watch `p1_erank` vs the `medlar` baseline of 6.03; Stage 4 decoder afterwards.
+3. If retraining future encoders from scratch: start with `--num_gv_samples` ≥ 98k from epoch 0 rather than warm-continuing.
